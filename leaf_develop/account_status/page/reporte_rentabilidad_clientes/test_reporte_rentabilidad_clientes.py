@@ -1,0 +1,62 @@
+# -*- coding: utf-8 -*-
+from __future__ import unicode_literals
+
+import unittest
+import frappe
+from leaf_develop.account_status.page.reporte_rentabilidad_clientes import (
+    reporte_rentabilidad_clientes as panel,
+)
+from leaf_develop.moduleview import get_accounts_module_data
+
+
+class TestReporteRentabilidadClientes(unittest.TestCase):
+    def tearDown(self):
+        frappe.set_user("Administrator")
+
+    def test_dashboard_returns_expected_structure(self):
+        frappe.set_user("Administrator")
+        result = panel.get_customer_profitability_dashboard(top_n=20)
+
+        self.assertIn("kpis", result)
+        self.assertIn("highlights", result)
+        self.assertIn("rankings", result)
+        self.assertIn("charts", result)
+        self.assertEqual(result["top_n"], 20)
+
+        for key in ("overall", "revenue", "items", "punctuality"):
+            self.assertIn(key, result["rankings"])
+            self.assertLessEqual(len(result["rankings"][key]), 20)
+
+        # Verify revenue ranking is sorted descending by total_billed
+        rev = result["rankings"]["revenue"]
+        for idx in range(len(rev) - 1):
+            self.assertGreaterEqual(rev[idx]["total_billed"], rev[idx + 1]["total_billed"])
+
+        # Verify items ranking is sorted descending by total_qty
+        items = result["rankings"]["items"]
+        for idx in range(len(items) - 1):
+            self.assertGreaterEqual(items[idx]["total_qty"], items[idx + 1]["total_qty"])
+
+    def test_accounts_moduleview_includes_profitability_page(self):
+        frappe.set_user("Administrator")
+        response = get_accounts_module_data("Accounts")
+        sections = response.get("data") or []
+        found = any(
+            item.get("name") == "reporte-rentabilidad-clientes"
+            and item.get("label") == "Reporte Rentabilidad de Clientes"
+            for sec in sections
+            for item in sec.get("items", [])
+        )
+        self.assertTrue(found, "Reporte Rentabilidad de Clientes debe aparecer en Accounts Receivable")
+
+    def test_guest_user_is_denied(self):
+        frappe.set_user("Guest")
+        with self.assertRaises(frappe.PermissionError):
+            panel.get_customer_profitability_dashboard()
+
+    def test_xlsx_export_produces_valid_workbook(self):
+        frappe.set_user("Administrator")
+        panel.export_customer_profitability_xlsx(top_n=20)
+        self.assertEqual(frappe.local.response.type, "binary")
+        self.assertTrue(frappe.local.response.filename.endswith(".xlsx"))
+        self.assertTrue(frappe.local.response.filecontent.startswith(b"PK\x03\x04"))

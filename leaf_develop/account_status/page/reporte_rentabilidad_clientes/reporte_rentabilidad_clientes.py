@@ -1,0 +1,646 @@
+# -*- coding: utf-8 -*-
+from __future__ import unicode_literals
+
+from io import BytesIO
+import frappe
+from frappe import _
+from frappe.utils import cint, flt, getdate, today
+import openpyxl
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
+
+
+def _check_permissions():
+    """Verify the current user can read Sales Invoice and Customer records."""
+    if not frappe.has_permission("Sales Invoice", "read"):
+        frappe.throw(
+            _("No tiene permisos para consultar Facturas de Venta"),
+            frappe.PermissionError,
+        )
+    if not frappe.has_permission("Customer", "read"):
+        frappe.throw(
+            _("No tiene permisos para consultar Clientes"),
+            frappe.PermissionError,
+        )
+
+
+@frappe.whitelist()
+def get_default_company():
+    """Return user's default company or the first permitted company."""
+    _check_permissions()
+    default_company = (
+        frappe.defaults.get_user_default("Company")
+        or frappe.db.get_single_value("Global Defaults", "default_company")
+    )
+    if default_company and frappe.db.exists("Company", default_company):
+        currency = frappe.db.get_value("Company", default_company, "default_currency") or "HNL"
+        return {"company": default_company, "currency": currency}
+
+    companies = frappe.get_list("Company", fields=["name", "default_currency"], limit_page_length=1)
+    if companies:
+        return {
+            "company": companies[0]["name"],
+            "currency": companies[0].get("default_currency") or "HNL",
+        }
+    return {"company": None, "currency": "HNL"}
+
+
+def _build_invoice_where(company=None, from_date=None, to_date=None, customer_group=None, territory=None, customer=None):
+    """Build parameterized SQL WHERE clauses for submitted Sales Invoices."""
+    clauses = ["si.docstatus = 1"]
+    params = {}
+
+    if company:
+        clauses.append("si.company = %(company)s")
+        params["company"] = company
+    if from_date:
+        clauses.append("si.posting_date >= %(from_date)s")
+        params["from_date"] = str(getdate(from_date))
+    if to_date:
+        clauses.append("si.posting_date <= %(to_date)s")
+        params["to_date"] = str(getdate(to_date))
+    if customer_group:
+        clauses.append("COALESCE(NULLIF(c.customer_group, ''), si.customer_group) = %(customer_group)s")
+        params["customer_group"] = customer_group
+    if territory:
+        clauses.append("COALESCE(NULLIF(c.territory, ''), si.territory) = %(territory)s")
+        params["territory"] = territory
+    if customer:
+        clauses.append("si.customer = %(customer)s")
+        params["customer"] = customer
+
+    return " AND ".join(clauses), params
+
+
+def _compute_customer_rows(where_sql, params):
+    """Aggregate sales, payments, items, and payment punctuality per customer."""
+    sales_rows = frappe.db.sql(
+        """
+        SELECT
+            si.customer,
+            COALESCE(NULLIF(c.customer_name, ''), NULLIF(si.customer_name, ''), si.customer) AS customer_name,
+            COALESCE(NULLIF(c.customer_group, ''), NULLIF(si.customer_group, ''), 'Sin Grupo') AS customer_group,
+            COALESCE(NULLIF(c.territory, ''), NULLIF(si.territory, ''), 'Sin Territorio') AS territory,
+            SUM(CASE WHEN IFNULL(si.is_return, 0) = 0 THEN 1 ELSE 0 END) AS invoice_count,
+            SUM(CASE WHEN IFNULL(si.is_return, 0) = 1 THEN 1 ELSE 0 END) AS return_count,
+            COALESCE(SUM(si.base_grand_total), 0) AS total_billed,
+            COALESCE(SUM(si.base_net_total), 0) AS net_billed,
+            COALESCE(SUM(si.outstanding_amount), 0) AS outstanding_amount,
+            SUM(
+                CASE
+                    WHEN IFNULL(si.is_return, 0) = 0
+                     AND si.outstanding_amount > 0.01
+                     AND si.due_date IS NOT NULL
+                     AND si.due_date < CURDATE()
+                    THEN 1 ELSE 0
+                END
+            ) AS overdue_invoices,
+            COALESCE(SUM(
+                CASE
+                    WHEN IFNULL(si.is_return, 0) = 0
+                     AND si.outstanding_amount > 0.01
+                     AND si.due_date IS NOT NULL
+                     AND si.due_date < CURDATE()
+                    THEN si.outstanding_amount ELSE 0
+                END
+            ), 0) AS overdue_amount,
+            MAX(si.posting_date) AS last_invoice_date
+        FROM `tabSales Invoice` si
+        LEFT JOIN `tabCustomer` c ON c.name = si.customer
+        WHERE {where_sql}
+        GROUP BY si.customer, customer_name, customer_group, territory
+        """.format(where_sql=where_sql),
+        params,
+        as_dict=True,
+    )
+
+    if not sales_rows:
+        return []
+
+    item_rows = frappe.db.sql(
+        """
+        SELECT
+            si.customer,
+            COALESCE(SUM(sii.qty), 0) AS total_qty,
+            COUNT(DISTINCT sii.item_code) AS distinct_items
+        FROM `tabSales Invoice` si
+        LEFT JOIN `tabCustomer` c ON c.name = si.customer
+        INNER JOIN `tabSales Invoice Item` sii ON sii.parent = si.name
+        WHERE {where_sql}
+        GROUP BY si.customer
+        """.format(where_sql=where_sql),
+        params,
+        as_dict=True,
+    )
+    items_by_customer = {r["customer"]: r for r in item_rows}
+
+    top_item_rows = frappe.db.sql(
+        """
+        SELECT
+            si.customer,
+            sii.item_code,
+            COALESCE(NULLIF(sii.item_name, ''), sii.item_code) AS item_name,
+            COALESCE(SUM(sii.qty), 0) AS item_qty
+        FROM `tabSales Invoice` si
+        LEFT JOIN `tabCustomer` c ON c.name = si.customer
+        INNER JOIN `tabSales Invoice Item` sii ON sii.parent = si.name
+        WHERE {where_sql}
+        GROUP BY si.customer, sii.item_code, item_name
+        ORDER BY si.customer, item_qty DESC
+        """.format(where_sql=where_sql),
+        params,
+        as_dict=True,
+    )
+    top_item_by_customer = {}
+    for r in top_item_rows:
+        if r["customer"] not in top_item_by_customer:
+            top_item_by_customer[r["customer"]] = {
+                "item_code": r["item_code"],
+                "item_name": r["item_name"],
+                "item_qty": flt(r["item_qty"], 2),
+            }
+
+    # Payment punctuality: measure days from invoice posting_date to last Payment Entry posting_date.
+    # Paid invoices without a Payment Entry Reference (e.g. POS cash sales) count as 0 days.
+    pay_rows = frappe.db.sql(
+        """
+        SELECT
+            inv.customer,
+            COUNT(*) AS settled_invoices,
+            AVG(inv.days_to_pay) AS avg_payment_days,
+            SUM(CASE WHEN inv.paid_on_time = 1 THEN 1 ELSE 0 END) AS paid_on_time_count
+        FROM (
+            SELECT
+                si.name,
+                si.customer,
+                GREATEST(
+                    DATEDIFF(
+                        COALESCE(MAX(pe.posting_date), si.posting_date),
+                        si.posting_date
+                    ),
+                    0
+                ) AS days_to_pay,
+                CASE
+                    WHEN COALESCE(MAX(pe.posting_date), si.posting_date) <= COALESCE(si.due_date, si.posting_date)
+                    THEN 1 ELSE 0
+                END AS paid_on_time
+            FROM `tabSales Invoice` si
+            LEFT JOIN `tabCustomer` c ON c.name = si.customer
+            LEFT JOIN `tabPayment Entry Reference` per
+                ON per.reference_doctype = 'Sales Invoice'
+               AND per.reference_name = si.name
+            LEFT JOIN `tabPayment Entry` pe
+                ON pe.name = per.parent
+               AND pe.docstatus = 1
+            WHERE {where_sql}
+              AND IFNULL(si.is_return, 0) = 0
+              AND (si.outstanding_amount <= 0.01 OR pe.name IS NOT NULL)
+            GROUP BY si.name, si.customer, si.posting_date, si.due_date
+        ) inv
+        GROUP BY inv.customer
+        """.format(where_sql=where_sql),
+        params,
+        as_dict=True,
+    )
+    pay_by_customer = {r["customer"]: r for r in pay_rows}
+
+    total_period_sales = sum(max(flt(r["total_billed"]), 0.0) for r in sales_rows) or 1.0
+    max_sales = max((max(flt(r["total_billed"]), 0.0) for r in sales_rows), default=1.0) or 1.0
+
+    enriched = []
+    for r in sales_rows:
+        cust = r["customer"]
+        invoice_count = cint(r["invoice_count"])
+        total_billed = flt(r["total_billed"], 2)
+        net_billed = flt(r["net_billed"], 2)
+        outstanding = max(flt(r["outstanding_amount"], 2), 0.0)
+        total_paid = max(flt(total_billed - outstanding, 2), 0.0)
+        overdue_invoices = cint(r["overdue_invoices"])
+        overdue_amount = max(flt(r["overdue_amount"], 2), 0.0)
+
+        collection_rate = (
+            min(round((total_paid / total_billed) * 100.0, 1), 100.0)
+            if total_billed > 0
+            else 0.0
+        )
+        avg_ticket = flt(total_billed / invoice_count, 2) if invoice_count > 0 else 0.0
+        sales_share = round((max(total_billed, 0.0) / total_period_sales) * 100.0, 2)
+
+        item_info = items_by_customer.get(cust, {})
+        total_qty = flt(item_info.get("total_qty"), 2)
+        distinct_items = cint(item_info.get("distinct_items"))
+        upt = flt(total_qty / invoice_count, 2) if invoice_count > 0 else 0.0
+        top_item = top_item_by_customer.get(cust) or {}
+
+        pay_info = pay_by_customer.get(cust)
+        if pay_info and cint(pay_info.get("settled_invoices")) > 0:
+            avg_payment_days = round(flt(pay_info.get("avg_payment_days")), 1)
+            settled_invoices = cint(pay_info.get("settled_invoices"))
+            paid_on_time_count = cint(pay_info.get("paid_on_time_count"))
+            on_time_rate = round((paid_on_time_count / settled_invoices) * 100.0, 1)
+        else:
+            avg_payment_days = None
+            settled_invoices = 0
+            paid_on_time_count = 0
+            on_time_rate = 0.0
+
+        if overdue_amount > 0.01:
+            payment_status = "Vencido"
+        elif outstanding <= 0.01:
+            payment_status = "Al Día"
+        else:
+            payment_status = "Corriente"
+
+        # Composite score (0-100): 45% revenue volume, 30% collection rate, 25% payment speed/punctuality
+        sales_component = (max(total_billed, 0.0) / max_sales) * 45.0
+        collection_component = (collection_rate / 100.0) * 30.0
+        if avg_payment_days is None:
+            speed_component = 0.0
+        else:
+            # 0 days => 25 pts; 60+ days => 0 pts; overdue balance halves speed points
+            raw_speed = max(0.0, 1.0 - (avg_payment_days / 60.0)) * 25.0
+            speed_component = raw_speed * (0.5 if overdue_amount > 0.01 else 1.0)
+        composite_score = round(sales_component + collection_component + speed_component, 1)
+
+        enriched.append({
+            "customer": cust,
+            "customer_name": r["customer_name"],
+            "customer_group": r["customer_group"],
+            "territory": r["territory"],
+            "invoice_count": invoice_count,
+            "return_count": cint(r["return_count"]),
+            "total_billed": total_billed,
+            "net_billed": net_billed,
+            "total_paid": total_paid,
+            "outstanding_amount": outstanding,
+            "collection_rate": collection_rate,
+            "avg_ticket": avg_ticket,
+            "sales_share": sales_share,
+            "total_qty": total_qty,
+            "distinct_items": distinct_items,
+            "upt": upt,
+            "top_item_code": top_item.get("item_code") or "",
+            "top_item_name": top_item.get("item_name") or "-",
+            "top_item_qty": flt(top_item.get("item_qty"), 2),
+            "settled_invoices": settled_invoices,
+            "avg_payment_days": avg_payment_days,
+            "paid_on_time_count": paid_on_time_count,
+            "on_time_rate": on_time_rate,
+            "overdue_invoices": overdue_invoices,
+            "overdue_amount": overdue_amount,
+            "payment_status": payment_status,
+            "composite_score": composite_score,
+            "last_invoice_date": str(r["last_invoice_date"]) if r["last_invoice_date"] else "",
+        })
+
+    return enriched
+
+
+@frappe.whitelist()
+def get_customer_profitability_dashboard(
+    company=None,
+    from_date=None,
+    to_date=None,
+    customer_group=None,
+    territory=None,
+    customer=None,
+    top_n=20,
+):
+    """Return KPIs, highlights, charts, and Top-N customer rankings across all 4 objectives."""
+    _check_permissions()
+
+    limit_n = max(1, min(cint(top_n) or 20, 100))
+    where_sql, params = _build_invoice_where(
+        company=company,
+        from_date=from_date,
+        to_date=to_date,
+        customer_group=customer_group,
+        territory=territory,
+        customer=customer,
+    )
+
+    rows = _compute_customer_rows(where_sql, params)
+
+    currency = "HNL"
+    if company and frappe.db.exists("Company", company):
+        currency = frappe.db.get_value("Company", company, "default_currency") or "HNL"
+    else:
+        currency = get_default_company().get("currency") or "HNL"
+
+    # 1. Best customers overall (sales + payments composite score)
+    ranking_overall = sorted(
+        rows,
+        key=lambda x: (x["composite_score"], x["total_paid"], x["total_billed"]),
+        reverse=True,
+    )[:limit_n]
+
+    # 2. Highest revenue (money)
+    ranking_revenue = sorted(
+        rows,
+        key=lambda x: (x["total_billed"], x["invoice_count"]),
+        reverse=True,
+    )[:limit_n]
+    cum_share = 0.0
+    for row in ranking_revenue:
+        cum_share = round(min(cum_share + row["sales_share"], 100.0), 2)
+        row["cumulative_share"] = cum_share
+
+    # 3. Highest volume in items
+    ranking_items = sorted(
+        rows,
+        key=lambda x: (x["total_qty"], x["distinct_items"], x["total_billed"]),
+        reverse=True,
+    )[:limit_n]
+
+    # 4. Most punctual / up-to-date payers (no overdue first, lowest avg payment days, highest collection rate)
+    ranking_punctuality = sorted(
+        rows,
+        key=lambda x: (
+            1 if x["overdue_amount"] > 0.01 else 0,
+            0 if x["payment_status"] == "Al Día" else (1 if x["payment_status"] == "Corriente" else 2),
+            x["avg_payment_days"] if x["avg_payment_days"] is not None else 9999.0,
+            -x["collection_rate"],
+            -x["total_paid"],
+        ),
+    )[:limit_n]
+
+    total_billed = round(sum(r["total_billed"] for r in rows), 2)
+    total_paid = round(sum(r["total_paid"] for r in rows), 2)
+    total_outstanding = round(sum(r["outstanding_amount"] for r in rows), 2)
+    total_overdue = round(sum(r["overdue_amount"] for r in rows), 2)
+    total_units = round(sum(r["total_qty"] for r in rows), 2)
+    total_invoices = sum(r["invoice_count"] for r in rows)
+    collection_rate_global = (
+        min(round((total_paid / total_billed) * 100.0, 1), 100.0) if total_billed > 0 else 0.0
+    )
+    customers_up_to_date = sum(1 for r in rows if r["payment_status"] == "Al Día")
+    dso_values = [r["avg_payment_days"] for r in rows if r["avg_payment_days"] is not None]
+    avg_dso_global = round(sum(dso_values) / len(dso_values), 1) if dso_values else 0.0
+
+    def _chart_payload(items, value_key, max_bars=10):
+        subset = items[:max_bars]
+        return {
+            "labels": [
+                (r["customer_name"][:22] + "...") if len(r["customer_name"]) > 25 else r["customer_name"]
+                for r in subset
+            ],
+            "values": [flt(r.get(value_key) or 0, 2) for r in subset],
+        }
+
+    return {
+        "currency": currency,
+        "top_n": limit_n,
+        "filters": {
+            "company": company or "",
+            "from_date": str(from_date) if from_date else "",
+            "to_date": str(to_date) if to_date else "",
+            "customer_group": customer_group or "",
+            "territory": territory or "",
+            "customer": customer or "",
+        },
+        "kpis": {
+            "active_customers": len(rows),
+            "customers_up_to_date": customers_up_to_date,
+            "total_invoices": total_invoices,
+            "total_billed": total_billed,
+            "total_paid": total_paid,
+            "total_outstanding": total_outstanding,
+            "total_overdue": total_overdue,
+            "collection_rate": collection_rate_global,
+            "total_units": total_units,
+            "avg_dso_days": avg_dso_global,
+        },
+        "highlights": {
+            "best_overall": ranking_overall[0] if ranking_overall else None,
+            "top_revenue": ranking_revenue[0] if ranking_revenue else None,
+            "top_items": ranking_items[0] if ranking_items else None,
+            "most_punctual": ranking_punctuality[0] if ranking_punctuality else None,
+        },
+        "rankings": {
+            "overall": ranking_overall,
+            "revenue": ranking_revenue,
+            "items": ranking_items,
+            "punctuality": ranking_punctuality,
+        },
+        "charts": {
+            "revenue": _chart_payload(ranking_revenue, "total_billed", 10),
+            "paid_vs_billed": {
+                "labels": [
+                    (r["customer_name"][:18] + "...") if len(r["customer_name"]) > 21 else r["customer_name"]
+                    for r in ranking_overall[:10]
+                ],
+                "billed": [flt(r["total_billed"], 2) for r in ranking_overall[:10]],
+                "paid": [flt(r["total_paid"], 2) for r in ranking_overall[:10]],
+            },
+            "items": _chart_payload(ranking_items, "total_qty", 10),
+            "punctuality": {
+                "labels": [
+                    (r["customer_name"][:22] + "...") if len(r["customer_name"]) > 25 else r["customer_name"]
+                    for r in ranking_punctuality[:10]
+                    if r["avg_payment_days"] is not None
+                ],
+                "values": [
+                    flt(r["avg_payment_days"], 1)
+                    for r in ranking_punctuality[:10]
+                    if r["avg_payment_days"] is not None
+                ],
+            },
+        },
+    }
+
+
+@frappe.whitelist()
+def get_customer_detail(customer, company=None, from_date=None, to_date=None):
+    """Return recent invoices and top purchased items for a single customer drill-down."""
+    _check_permissions()
+    if not customer:
+        frappe.throw(_("Debe especificar un Cliente"))
+
+    where_sql, params = _build_invoice_where(
+        company=company,
+        from_date=from_date,
+        to_date=to_date,
+        customer=customer,
+    )
+
+    invoices = frappe.db.sql(
+        """
+        SELECT
+            si.name,
+            si.posting_date,
+            si.due_date,
+            si.base_grand_total AS grand_total,
+            si.outstanding_amount,
+            si.status,
+            si.is_return
+        FROM `tabSales Invoice` si
+        LEFT JOIN `tabCustomer` c ON c.name = si.customer
+        WHERE {where_sql}
+        ORDER BY si.posting_date DESC, si.creation DESC
+        LIMIT 15
+        """.format(where_sql=where_sql),
+        params,
+        as_dict=True,
+    )
+
+    top_items = frappe.db.sql(
+        """
+        SELECT
+            sii.item_code,
+            COALESCE(NULLIF(sii.item_name, ''), sii.item_code) AS item_name,
+            COALESCE(SUM(sii.qty), 0) AS total_qty,
+            COALESCE(SUM(sii.base_amount), 0) AS total_amount
+        FROM `tabSales Invoice` si
+        LEFT JOIN `tabCustomer` c ON c.name = si.customer
+        INNER JOIN `tabSales Invoice Item` sii ON sii.parent = si.name
+        WHERE {where_sql}
+        GROUP BY sii.item_code, item_name
+        ORDER BY total_qty DESC
+        LIMIT 10
+        """.format(where_sql=where_sql),
+        params,
+        as_dict=True,
+    )
+
+    for inv in invoices:
+        inv["posting_date"] = str(inv["posting_date"]) if inv["posting_date"] else ""
+        inv["due_date"] = str(inv["due_date"]) if inv["due_date"] else ""
+
+    return {
+        "customer": customer,
+        "customer_name": frappe.db.get_value("Customer", customer, "customer_name") or customer,
+        "invoices": invoices,
+        "top_items": top_items,
+    }
+
+
+@frappe.whitelist()
+def export_customer_profitability_xlsx(
+    company=None,
+    from_date=None,
+    to_date=None,
+    customer_group=None,
+    territory=None,
+    customer=None,
+    top_n=20,
+):
+    """Export all 4 rankings to a styled multi-sheet Excel (.xlsx) workbook."""
+    _check_permissions()
+
+    data = get_customer_profitability_dashboard(
+        company=company,
+        from_date=from_date,
+        to_date=to_date,
+        customer_group=customer_group,
+        territory=territory,
+        customer=customer,
+        top_n=top_n,
+    )
+
+    wb = openpyxl.Workbook()
+    header_fill = PatternFill(start_color="1E3A5F", end_color="1E3A5F", fill_type="solid")
+    header_font = Font(color="FFFFFF", bold=True, size=10)
+
+    def _populate_sheet(ws, title, headers, rows_data):
+        ws.title = title
+        ws.append(headers)
+        for col_idx in range(1, len(headers) + 1):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+        for row_vals in rows_data:
+            ws.append(row_vals)
+        for col_idx in range(1, len(headers) + 1):
+            col_letter = get_column_letter(col_idx)
+            max_len = max(
+                len(str(ws.cell(row=r_i, column=col_idx).value or ""))
+                for r_i in range(1, ws.max_row + 1)
+            )
+            ws.column_dimensions[col_letter].width = min(max(max_len + 4, 12), 42)
+
+    ws_overall = wb.active
+    _populate_sheet(
+        ws_overall,
+        "Top General",
+        [
+            "#", "Cliente", "Nombre", "Grupo", "Score", "Facturas",
+            "Facturado", "Pagado", "Saldo Pendiente", "% Cobranza",
+            "Días Prom. Pago", "Estado Pago",
+        ],
+        [
+            [
+                idx, r["customer"], r["customer_name"], r["customer_group"],
+                r["composite_score"], r["invoice_count"], r["total_billed"],
+                r["total_paid"], r["outstanding_amount"], r["collection_rate"],
+                r["avg_payment_days"] if r["avg_payment_days"] is not None else "N/A",
+                r["payment_status"],
+            ]
+            for idx, r in enumerate(data["rankings"]["overall"], start=1)
+        ],
+    )
+
+    _populate_sheet(
+        wb.create_sheet(),
+        "Top Dinero",
+        [
+            "#", "Cliente", "Nombre", "Facturas", "Total Facturado",
+            "Neto", "Ticket Promedio", "Pagado", "Pendiente",
+            "% Participación", "% Acumulado",
+        ],
+        [
+            [
+                idx, r["customer"], r["customer_name"], r["invoice_count"],
+                r["total_billed"], r["net_billed"], r["avg_ticket"],
+                r["total_paid"], r["outstanding_amount"], r["sales_share"],
+                r.get("cumulative_share", 0),
+            ]
+            for idx, r in enumerate(data["rankings"]["revenue"], start=1)
+        ],
+    )
+
+    _populate_sheet(
+        wb.create_sheet(),
+        "Top Items",
+        [
+            "#", "Cliente", "Nombre", "Unidades Compradas", "Ítems Distintos",
+            "Facturas", "Ítems / Factura", "Producto Principal", "Cant. Principal",
+            "Total Facturado",
+        ],
+        [
+            [
+                idx, r["customer"], r["customer_name"], r["total_qty"],
+                r["distinct_items"], r["invoice_count"], r["upt"],
+                r["top_item_name"], r["top_item_qty"], r["total_billed"],
+            ]
+            for idx, r in enumerate(data["rankings"]["items"], start=1)
+        ],
+    )
+
+    _populate_sheet(
+        wb.create_sheet(),
+        "Puntualidad Pagos",
+        [
+            "#", "Cliente", "Nombre", "Estado", "Días Prom. Pago",
+            "% A Tiempo", "Facturas Liquidadas", "Facturas Vencidas",
+            "Monto Vencido", "Total Pagado", "Saldo Pendiente",
+        ],
+        [
+            [
+                idx, r["customer"], r["customer_name"], r["payment_status"],
+                r["avg_payment_days"] if r["avg_payment_days"] is not None else "N/A",
+                r["on_time_rate"], r["settled_invoices"], r["overdue_invoices"],
+                r["overdue_amount"], r["total_paid"], r["outstanding_amount"],
+            ]
+            for idx, r in enumerate(data["rankings"]["punctuality"], start=1)
+        ],
+    )
+
+    output = BytesIO()
+    wb.save(output)
+    output.seek(0)
+
+    filename = "reporte_rentabilidad_clientes_{0}.xlsx".format(today())
+    frappe.local.response.filename = filename
+    frappe.local.response.filecontent = output.getvalue()
+    frappe.local.response.type = "binary"

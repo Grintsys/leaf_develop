@@ -1,0 +1,32 @@
+{
+ "content": null,
+ "creation": "2026-12-08 12:30:00.000000",
+ "docstatus": 0,
+ "doctype": "Page",
+ "idx": 0,
+ "modified": "2026-12-08 12:30:00.000000",
+ "modified_by": "Administrator",
+ "module": "Account status",
+ "name": "reporte-rentabilidad-clientes",
+ "owner": "Administrator",
+ "page_name": "reporte-rentabilidad-clientes",
+ "roles": [
+  {
+   "role": "Accounts Manager"
+  },
+  {
+   "role": "Accounts User"
+  },
+  {
+   "role": "Sales Manager"
+  },
+  {
+   "role": "Sales User"
+  },
+  {
+   "role": "System Manager"
+  }
+ ],
+ "standard": "Yes",
+ "title": "Reporte Rentabilidad de Clientes"
+}
