@@ -2,6 +2,7 @@
 from __future__ import unicode_literals
 
 from io import BytesIO
+import json
 import frappe
 from frappe import _
 from frappe.utils import cint, flt, getdate, today
@@ -45,7 +46,88 @@ def get_default_company():
     return {"company": None, "currency": "HNL"}
 
 
-def _build_invoice_where(company=None, from_date=None, to_date=None, customer_group=None, territory=None, customer=None):
+def _parse_naming_series(naming_series):
+    """Normalize naming_series filter input into a clean list of non-empty strings."""
+    if not naming_series:
+        return []
+    if isinstance(naming_series, (list, tuple)):
+        return [str(s).strip() for s in naming_series if str(s).strip()]
+    if isinstance(naming_series, str):
+        raw = naming_series.strip()
+        if not raw:
+            return []
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return [str(s).strip() for s in parsed if str(s).strip()]
+        except Exception:
+            pass
+        return [s.strip() for s in raw.split(",") if s.strip()]
+    return []
+
+
+@frappe.whitelist()
+def get_naming_series_options(company=None):
+    """Return available Sales Invoice naming series (used in DB + configured in DocType)."""
+    _check_permissions()
+
+    where_clauses = [
+        "docstatus = 1",
+        "naming_series IS NOT NULL",
+        "naming_series != ''",
+    ]
+    params = {}
+    if company:
+        where_clauses.append("company = %(company)s")
+        params["company"] = company
+
+    db_rows = frappe.db.sql(
+        """
+        SELECT naming_series, COUNT(*) AS invoice_count
+        FROM `tabSales Invoice`
+        WHERE {where_sql}
+        GROUP BY naming_series
+        ORDER BY invoice_count DESC, naming_series ASC
+        """.format(where_sql=" AND ".join(where_clauses)),
+        params,
+        as_dict=True,
+    )
+
+    seen = {}
+    options = []
+    for row in db_rows:
+        series = (row.get("naming_series") or "").strip()
+        if series and series not in seen:
+            seen[series] = True
+            count = cint(row.get("invoice_count"))
+            options.append({
+                "value": series,
+                "description": _("{0} facturas").format(count),
+            })
+
+    meta_field = frappe.get_meta("Sales Invoice").get_field("naming_series")
+    meta_options = (meta_field.options or "").splitlines() if meta_field else []
+    for opt in meta_options:
+        series = opt.strip()
+        if series and series not in seen:
+            seen[series] = True
+            options.append({
+                "value": series,
+                "description": _("Serie configurada"),
+            })
+
+    return options
+
+
+def _build_invoice_where(
+    company=None,
+    from_date=None,
+    to_date=None,
+    customer_group=None,
+    territory=None,
+    customer=None,
+    naming_series=None,
+):
     """Build parameterized SQL WHERE clauses for submitted Sales Invoices."""
     clauses = ["si.docstatus = 1"]
     params = {}
@@ -68,6 +150,11 @@ def _build_invoice_where(company=None, from_date=None, to_date=None, customer_gr
     if customer:
         clauses.append("si.customer = %(customer)s")
         params["customer"] = customer
+
+    series_list = _parse_naming_series(naming_series)
+    if series_list:
+        clauses.append("si.naming_series IN %(naming_series)s")
+        params["naming_series"] = tuple(series_list)
 
     return " AND ".join(clauses), params
 
@@ -304,12 +391,14 @@ def get_customer_profitability_dashboard(
     customer_group=None,
     territory=None,
     customer=None,
+    naming_series=None,
     top_n=20,
 ):
     """Return KPIs, highlights, charts, and Top-N customer rankings across all 4 objectives."""
     _check_permissions()
 
     limit_n = max(1, min(cint(top_n) or 20, 100))
+    series_list = _parse_naming_series(naming_series)
     where_sql, params = _build_invoice_where(
         company=company,
         from_date=from_date,
@@ -317,6 +406,7 @@ def get_customer_profitability_dashboard(
         customer_group=customer_group,
         territory=territory,
         customer=customer,
+        naming_series=series_list,
     )
 
     rows = _compute_customer_rows(where_sql, params)
@@ -397,6 +487,7 @@ def get_customer_profitability_dashboard(
             "customer_group": customer_group or "",
             "territory": territory or "",
             "customer": customer or "",
+            "naming_series": series_list,
         },
         "kpis": {
             "active_customers": len(rows),
@@ -450,7 +541,7 @@ def get_customer_profitability_dashboard(
 
 
 @frappe.whitelist()
-def get_customer_detail(customer, company=None, from_date=None, to_date=None):
+def get_customer_detail(customer, company=None, from_date=None, to_date=None, naming_series=None):
     """Return recent invoices and top purchased items for a single customer drill-down."""
     _check_permissions()
     if not customer:
@@ -461,6 +552,7 @@ def get_customer_detail(customer, company=None, from_date=None, to_date=None):
         from_date=from_date,
         to_date=to_date,
         customer=customer,
+        naming_series=naming_series,
     )
 
     invoices = frappe.db.sql(
@@ -522,6 +614,7 @@ def export_customer_profitability_xlsx(
     customer_group=None,
     territory=None,
     customer=None,
+    naming_series=None,
     top_n=20,
 ):
     """Export all 4 rankings to a styled multi-sheet Excel (.xlsx) workbook."""
@@ -534,6 +627,7 @@ def export_customer_profitability_xlsx(
         customer_group=customer_group,
         territory=territory,
         customer=customer,
+        naming_series=naming_series,
         top_n=top_n,
     )
 

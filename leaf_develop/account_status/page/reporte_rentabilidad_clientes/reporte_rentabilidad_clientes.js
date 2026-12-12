@@ -177,8 +177,13 @@ class ReporteRentabilidadClientesApp {
 					padding: 12px 14px 4px 14px;
 					margin-bottom: 16px;
 					display: grid;
-					grid-template-columns: repeat(6, minmax(0, 1fr));
+					grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
 					grid-gap: 10px;
+				}
+				.leaf-cust-filters .multiselect-list .dropdown-menu {
+					min-width: 260px;
+					max-height: 280px;
+					overflow-y: auto;
 				}
 				.leaf-cust-filters .frappe-control {
 					margin-bottom: 6px !important;
@@ -509,6 +514,36 @@ class ReporteRentabilidadClientesApp {
 			fieldtype: 'Link',
 			options: 'Territory'
 		});
+		this.f_naming_series = make_field({
+			fieldname: 'naming_series',
+			label: __('Series de Facturación'),
+			fieldtype: 'MultiSelectList',
+			placeholder: __('Todas las series'),
+			get_data: function(txt) {
+				return new Promise(function(resolve) {
+					frappe.call({
+						method: 'leaf_develop.account_status.page.reporte_rentabilidad_clientes.reporte_rentabilidad_clientes.get_naming_series_options',
+						args: {
+							company: me.f_company ? (me.f_company.get_value() || '') : ''
+						},
+						callback: function(r) {
+							var list = r.message || [];
+							if (txt) {
+								var q = String(txt).toLowerCase();
+								list = list.filter(function(item) {
+									return (item.value || '').toLowerCase().indexOf(q) !== -1
+										|| (item.description || '').toLowerCase().indexOf(q) !== -1;
+								});
+							}
+							resolve(list);
+						},
+						error: function() {
+							resolve([]);
+						}
+					});
+				});
+			}
+		});
 		this.f_top_n = make_field({
 			fieldname: 'top_n',
 			label: __('Ranking Top'),
@@ -597,12 +632,17 @@ class ReporteRentabilidadClientesApp {
 	}
 
 	get_filter_values() {
+		var selected_series = this.f_naming_series ? (this.f_naming_series.get_value() || []) : [];
+		if (!Array.isArray(selected_series)) {
+			selected_series = selected_series ? [selected_series] : [];
+		}
 		return {
 			company: this.f_company.get_value() || '',
 			from_date: this.f_from_date.get_value() || '',
 			to_date: this.f_to_date.get_value() || '',
 			customer_group: this.f_customer_group.get_value() || '',
 			territory: this.f_territory.get_value() || '',
+			naming_series: selected_series.length ? JSON.stringify(selected_series) : '',
 			top_n: cint(this.f_top_n.get_value()) || 20
 		};
 	}
@@ -972,7 +1012,8 @@ class ReporteRentabilidadClientesApp {
 				customer: customer,
 				company: args.company,
 				from_date: args.from_date,
-				to_date: args.to_date
+				to_date: args.to_date,
+				naming_series: args.naming_series
 			},
 			callback: function(r) {
 				if (!r.message) return;

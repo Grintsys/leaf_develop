@@ -60,3 +60,27 @@ class TestReporteRentabilidadClientes(unittest.TestCase):
         self.assertEqual(frappe.local.response.type, "binary")
         self.assertTrue(frappe.local.response.filename.endswith(".xlsx"))
         self.assertTrue(frappe.local.response.filecontent.startswith(b"PK\x03\x04"))
+
+    def test_naming_series_multi_filter(self):
+        frappe.set_user("Administrator")
+        self.assertEqual(panel._parse_naming_series(None), [])
+        self.assertEqual(panel._parse_naming_series(""), [])
+        self.assertEqual(panel._parse_naming_series("[]"), [])
+        self.assertEqual(panel._parse_naming_series('["SERIE-A", "SERIE-B"]'), ["SERIE-A", "SERIE-B"])
+        self.assertEqual(panel._parse_naming_series("SERIE-A, SERIE-B"), ["SERIE-A", "SERIE-B"])
+
+        options = panel.get_naming_series_options()
+        self.assertIsInstance(options, list)
+
+        # Empty naming_series includes all series
+        all_res = panel.get_customer_profitability_dashboard(naming_series="", top_n=20)
+        self.assertEqual(all_res["filters"]["naming_series"], [])
+
+        # Non-existent multiple series filters out all invoices cleanly
+        empty_res = panel.get_customer_profitability_dashboard(
+            naming_series='["__NO_EXISTE_1__", "__NO_EXISTE_2__"]',
+            top_n=20,
+        )
+        self.assertEqual(empty_res["kpis"]["active_customers"], 0)
+        self.assertEqual(empty_res["filters"]["naming_series"], ["__NO_EXISTE_1__", "__NO_EXISTE_2__"])
+
