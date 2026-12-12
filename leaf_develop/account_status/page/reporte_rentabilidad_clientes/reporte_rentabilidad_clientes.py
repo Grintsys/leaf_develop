@@ -159,8 +159,24 @@ def _build_invoice_where(
     return " AND ".join(clauses), params
 
 
-def _compute_customer_rows(where_sql, params):
+def _normalize_weights(w_billed=40, w_paid=30, w_ontime_speed=20, w_overdue=10):
+    """Parse and normalize the 4 ranking criteria weights so they sum to 100."""
+    raw = {
+        "billed": max(flt(w_billed), 0.0),
+        "paid": max(flt(w_paid), 0.0),
+        "ontime_speed": max(flt(w_ontime_speed), 0.0),
+        "overdue": max(flt(w_overdue), 0.0),
+    }
+    total = sum(raw.values())
+    if total <= 0:
+        return {"billed": 40.0, "paid": 30.0, "ontime_speed": 20.0, "overdue": 10.0}
+    return {k: round((v / total) * 100.0, 2) for k, v in raw.items()}
+
+
+def _compute_customer_rows(where_sql, params, weights=None):
     """Aggregate sales, payments, items, and payment punctuality per customer."""
+    if not weights:
+        weights = _normalize_weights()
     sales_rows = frappe.db.sql(
         """
         SELECT
@@ -248,14 +264,16 @@ def _compute_customer_rows(where_sql, params):
             }
 
     # Payment punctuality: measure days from invoice posting_date to last Payment Entry posting_date.
-    # Paid invoices without a Payment Entry Reference (e.g. POS cash sales) count as 0 days.
+    # Separates invoices paid on/before due_date (criterion 3) vs paid after due_date (criterion 4).
     pay_rows = frappe.db.sql(
         """
         SELECT
             inv.customer,
             COUNT(*) AS settled_invoices,
             AVG(inv.days_to_pay) AS avg_payment_days,
-            SUM(CASE WHEN inv.paid_on_time = 1 THEN 1 ELSE 0 END) AS paid_on_time_count
+            SUM(CASE WHEN inv.paid_on_time = 1 THEN 1 ELSE 0 END) AS paid_on_time_count,
+            SUM(CASE WHEN inv.paid_on_time = 0 THEN 1 ELSE 0 END) AS paid_late_count,
+            AVG(CASE WHEN inv.paid_on_time = 1 THEN inv.days_to_pay ELSE NULL END) AS avg_ontime_payment_days
         FROM (
             SELECT
                 si.name,
@@ -324,11 +342,19 @@ def _compute_customer_rows(where_sql, params):
             avg_payment_days = round(flt(pay_info.get("avg_payment_days")), 1)
             settled_invoices = cint(pay_info.get("settled_invoices"))
             paid_on_time_count = cint(pay_info.get("paid_on_time_count"))
+            paid_late_count = cint(pay_info.get("paid_late_count"))
+            avg_ontime_payment_days = (
+                round(flt(pay_info.get("avg_ontime_payment_days")), 1)
+                if pay_info.get("avg_ontime_payment_days") is not None
+                else None
+            )
             on_time_rate = round((paid_on_time_count / settled_invoices) * 100.0, 1)
         else:
             avg_payment_days = None
             settled_invoices = 0
             paid_on_time_count = 0
+            paid_late_count = 0
+            avg_ontime_payment_days = None
             on_time_rate = 0.0
 
         if overdue_amount > 0.01:
@@ -338,16 +364,32 @@ def _compute_customer_rows(where_sql, params):
         else:
             payment_status = "Corriente"
 
-        # Composite score (0-100): 45% revenue volume, 30% collection rate, 25% payment speed/punctuality
-        sales_component = (max(total_billed, 0.0) / max_sales) * 45.0
-        collection_component = (collection_rate / 100.0) * 30.0
-        if avg_payment_days is None:
-            speed_component = 0.0
+        # 4-Criteria Weighted Score (0-100) following configurable priority weights:
+        # 1) Billed amount (money)
+        raw_billed = (max(total_billed, 0.0) / max_sales) * 100.0
+        pts_billed = round(raw_billed * (weights["billed"] / 100.0), 2)
+
+        # 2) Paid ratio of billed amount
+        raw_paid = collection_rate
+        pts_paid = round(raw_paid * (weights["paid"] / 100.0), 2)
+
+        # 3) Payment speed while NOT overdue (invoices paid on/before due_date)
+        if avg_ontime_payment_days is not None and paid_on_time_count > 0:
+            raw_ontime_speed = max(0.0, 1.0 - (avg_ontime_payment_days / 60.0)) * 100.0
         else:
-            # 0 days => 25 pts; 60+ days => 0 pts; overdue balance halves speed points
-            raw_speed = max(0.0, 1.0 - (avg_payment_days / 60.0)) * 25.0
-            speed_component = raw_speed * (0.5 if overdue_amount > 0.01 else 1.0)
-        composite_score = round(sales_component + collection_component + speed_component, 1)
+            raw_ontime_speed = 0.0
+        pts_ontime_speed = round(raw_ontime_speed * (weights["ontime_speed"] / 100.0), 2)
+
+        # 4) Penalty for invoices paid already overdue or currently overdue
+        late_or_overdue_count = paid_late_count + overdue_invoices
+        if invoice_count > 0:
+            clean_ratio = max(0.0, 1.0 - (late_or_overdue_count / float(invoice_count)))
+            raw_overdue = clean_ratio * 100.0
+        else:
+            raw_overdue = 0.0
+        pts_overdue = round(raw_overdue * (weights["overdue"] / 100.0), 2)
+
+        composite_score = round(pts_billed + pts_paid + pts_ontime_speed + pts_overdue, 1)
 
         enriched.append({
             "customer": cust,
@@ -371,11 +413,17 @@ def _compute_customer_rows(where_sql, params):
             "top_item_qty": flt(top_item.get("item_qty"), 2),
             "settled_invoices": settled_invoices,
             "avg_payment_days": avg_payment_days,
+            "avg_ontime_payment_days": avg_ontime_payment_days,
             "paid_on_time_count": paid_on_time_count,
+            "paid_late_count": paid_late_count,
             "on_time_rate": on_time_rate,
             "overdue_invoices": overdue_invoices,
             "overdue_amount": overdue_amount,
             "payment_status": payment_status,
+            "pts_billed": pts_billed,
+            "pts_paid": pts_paid,
+            "pts_ontime_speed": pts_ontime_speed,
+            "pts_overdue": pts_overdue,
             "composite_score": composite_score,
             "last_invoice_date": str(r["last_invoice_date"]) if r["last_invoice_date"] else "",
         })
@@ -393,11 +441,16 @@ def get_customer_profitability_dashboard(
     customer=None,
     naming_series=None,
     top_n=20,
+    w_billed=40,
+    w_paid=30,
+    w_ontime_speed=20,
+    w_overdue=10,
 ):
-    """Return KPIs, highlights, charts, and Top-N customer rankings across all 4 objectives."""
+    """Return KPIs, highlights, charts, and Top-N customer rankings across all criteria."""
     _check_permissions()
 
     limit_n = max(1, min(cint(top_n) or 20, 100))
+    weights = _normalize_weights(w_billed, w_paid, w_ontime_speed, w_overdue)
     series_list = _parse_naming_series(naming_series)
     where_sql, params = _build_invoice_where(
         company=company,
@@ -409,7 +462,7 @@ def get_customer_profitability_dashboard(
         naming_series=series_list,
     )
 
-    rows = _compute_customer_rows(where_sql, params)
+    rows = _compute_customer_rows(where_sql, params, weights=weights)
 
     currency = "HNL"
     if company and frappe.db.exists("Company", company):
@@ -480,6 +533,7 @@ def get_customer_profitability_dashboard(
     return {
         "currency": currency,
         "top_n": limit_n,
+        "weights": weights,
         "filters": {
             "company": company or "",
             "from_date": str(from_date) if from_date else "",
@@ -512,6 +566,7 @@ def get_customer_profitability_dashboard(
             "revenue": ranking_revenue,
             "items": ranking_items,
             "punctuality": ranking_punctuality,
+            "weighted": ranking_overall,
         },
         "charts": {
             "revenue": _chart_payload(ranking_revenue, "total_billed", 10),
@@ -522,6 +577,16 @@ def get_customer_profitability_dashboard(
                 ],
                 "billed": [flt(r["total_billed"], 2) for r in ranking_overall[:10]],
                 "paid": [flt(r["total_paid"], 2) for r in ranking_overall[:10]],
+            },
+            "weighted_breakdown": {
+                "labels": [
+                    (r["customer_name"][:18] + "...") if len(r["customer_name"]) > 21 else r["customer_name"]
+                    for r in ranking_overall[:10]
+                ],
+                "pts_billed": [flt(r["pts_billed"], 2) for r in ranking_overall[:10]],
+                "pts_paid": [flt(r["pts_paid"], 2) for r in ranking_overall[:10]],
+                "pts_ontime_speed": [flt(r["pts_ontime_speed"], 2) for r in ranking_overall[:10]],
+                "pts_overdue": [flt(r["pts_overdue"], 2) for r in ranking_overall[:10]],
             },
             "items": _chart_payload(ranking_items, "total_qty", 10),
             "punctuality": {
@@ -616,8 +681,12 @@ def export_customer_profitability_xlsx(
     customer=None,
     naming_series=None,
     top_n=20,
+    w_billed=40,
+    w_paid=30,
+    w_ontime_speed=20,
+    w_overdue=10,
 ):
-    """Export all 4 rankings to a styled multi-sheet Excel (.xlsx) workbook."""
+    """Export all 5 rankings (including Weighted Criteria) to a styled Excel (.xlsx) workbook."""
     _check_permissions()
 
     data = get_customer_profitability_dashboard(
@@ -629,6 +698,10 @@ def export_customer_profitability_xlsx(
         customer=customer,
         naming_series=naming_series,
         top_n=top_n,
+        w_billed=w_billed,
+        w_paid=w_paid,
+        w_ontime_speed=w_ontime_speed,
+        w_overdue=w_overdue,
     )
 
     wb = openpyxl.Workbook()
@@ -727,6 +800,32 @@ def export_customer_profitability_xlsx(
                 r["overdue_amount"], r["total_paid"], r["outstanding_amount"],
             ]
             for idx, r in enumerate(data["rankings"]["punctuality"], start=1)
+        ],
+    )
+
+    w = data["weights"]
+    _populate_sheet(
+        wb.create_sheet(),
+        "Ranking Ponderado",
+        [
+            "#", "Cliente", "Nombre", "Score Total",
+            "Facturado", "Pts Facturado ({0}%)".format(w["billed"]),
+            "Cobrado", "% Cobranza", "Pts Pagado ({0}%)".format(w["paid"]),
+            "Días Sin Vencer", "Pts Rapidez ({0}%)".format(w["ontime_speed"]),
+            "Pagadas Vencidas", "Vencidas Abiertas", "Pts Sin Vencido ({0}%)".format(w["overdue"]),
+            "Estado",
+        ],
+        [
+            [
+                idx, r["customer"], r["customer_name"], r["composite_score"],
+                r["total_billed"], r["pts_billed"],
+                r["total_paid"], r["collection_rate"], r["pts_paid"],
+                r["avg_ontime_payment_days"] if r["avg_ontime_payment_days"] is not None else "N/A",
+                r["pts_ontime_speed"],
+                r["paid_late_count"], r["overdue_invoices"], r["pts_overdue"],
+                r["payment_status"],
+            ]
+            for idx, r in enumerate(data["rankings"]["weighted"], start=1)
         ],
     )
 

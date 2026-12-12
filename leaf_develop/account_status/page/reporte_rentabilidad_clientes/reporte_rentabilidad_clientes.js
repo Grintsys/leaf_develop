@@ -16,6 +16,12 @@ class ReporteRentabilidadClientesApp {
 		this.last_data = null;
 		this.currency = 'HNL';
 		this.search_term = '';
+		this.weights = {
+			w_billed: 40,
+			w_paid: 30,
+			w_ontime_speed: 20,
+			w_overdue: 10
+		};
 		this._initializing = true;
 
 		this.setup_header_actions();
@@ -392,9 +398,106 @@ class ReporteRentabilidadClientesApp {
 					color: #6b7f91;
 					font-size: 13.5px;
 				}
+				.leaf-weights-card {
+					background: #fff;
+					border: 1px solid #d9e6f0;
+					border-left: 4px solid #7cb342;
+					border-radius: 10px;
+					padding: 12px 15px;
+					margin-bottom: 16px;
+					box-shadow: 0 2px 8px rgba(16, 36, 61, 0.03);
+				}
+				.leaf-weights-top {
+					display: flex;
+					justify-content: space-between;
+					align-items: center;
+					flex-wrap: wrap;
+					margin-bottom: 10px;
+				}
+				.leaf-weights-title {
+					font-size: 13px;
+					font-weight: 700;
+					color: #10243d;
+				}
+				.leaf-weights-presets {
+					display: flex;
+					align-items: center;
+					flex-wrap: wrap;
+					gap: 6px;
+				}
+				.leaf-preset-btn {
+					border: 1px solid #cfdbe4;
+					background: #f8fafc;
+					color: #1e3a5f;
+					border-radius: 6px;
+					padding: 3px 9px;
+					font-size: 11.5px;
+					font-weight: 600;
+					cursor: pointer;
+				}
+				.leaf-preset-btn:hover {
+					background: #e6eef7;
+				}
+				.leaf-weights-grid {
+					display: grid;
+					grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+					grid-gap: 10px;
+					align-items: end;
+				}
+				.leaf-weight-field label {
+					display: block;
+					font-size: 11px;
+					font-weight: 700;
+					color: #4b6277;
+					margin-bottom: 4px;
+				}
+				.leaf-weight-field input {
+					width: 100%;
+					height: 30px;
+					padding: 4px 8px;
+					border: 1px solid #cfdbe4;
+					border-radius: 6px;
+					font-size: 13px;
+					font-weight: 700;
+					color: #10243d;
+				}
+				.leaf-weights-apply {
+					display: flex;
+					align-items: center;
+					gap: 8px;
+				}
+				.leaf-weights-sum {
+					font-size: 11.5px;
+					font-weight: 700;
+					padding: 4px 8px;
+					border-radius: 6px;
+					background: #dcfce7;
+					color: #166534;
+					white-space: nowrap;
+				}
+				.leaf-weights-sum.warn {
+					background: #fef3c7;
+					color: #92400e;
+				}
+				.leaf-apply-btn {
+					height: 30px;
+					padding: 0 12px;
+					border: 0;
+					border-radius: 6px;
+					background: #1e3a5f;
+					color: #fff;
+					font-size: 12px;
+					font-weight: 700;
+					cursor: pointer;
+					white-space: nowrap;
+				}
+				.leaf-apply-btn:hover {
+					background: #162c49;
+				}
 				@media (max-width: 1100px) {
 					.leaf-cust-filters { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 					.leaf-kpi-grid, .leaf-podium-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+					.leaf-weights-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 				}
 				@media (max-width: 768px) {
 					.leaf-cust-shell { flex-direction: column; }
@@ -428,17 +531,53 @@ class ReporteRentabilidadClientesApp {
 					<button class="leaf-cust-nav-btn" data-view="punctuality">
 						<i class="fa fa-clock-o"></i><span>Pagos al Día y Rapidez</span>
 					</button>
-					<div class="leaf-cust-sidebar-foot">
-						<strong>Score General:</strong><br>
-						45% Volumen Dinero<br>
-						30% Tasa Cobranza<br>
-						25% Puntualidad (DSO)<br><br>
+					<button class="leaf-cust-nav-btn" data-view="weighted">
+						<i class="fa fa-sliders"></i><span>Ranking Ponderado</span>
+					</button>
+					<div class="leaf-cust-sidebar-foot" id="leaf-sidebar-weights-info">
+						<strong>Pesos de Criterio:</strong><br>
+						1. 40% Facturado<br>
+						2. 30% Pagado<br>
+						3. 20% Rapidez sin vencer<br>
+						4. 10% Sin pago vencido<br><br>
 						Haz clic en cualquier cliente para ver su ficha detallada.
 					</div>
 				</div>
 
 				<div class="leaf-cust-main">
 					<div class="leaf-cust-filters" id="leaf-cust-filters"></div>
+					<div class="leaf-weights-card" id="leaf-weights-card">
+						<div class="leaf-weights-top">
+							<div class="leaf-weights-title"><i class="fa fa-sliders"></i> Prioridad y Pesos de Criterio (%) — Ranking General y Ponderado</div>
+							<div class="leaf-weights-presets">
+								<button type="button" class="leaf-preset-btn" data-preset="gaja">GAJA (40/30/20/10)</button>
+								<button type="button" class="leaf-preset-btn" data-preset="sales">Enfoque Ventas (60/20/10/10)</button>
+								<button type="button" class="leaf-preset-btn" data-preset="collection">Enfoque Cobranza (20/40/20/20)</button>
+							</div>
+						</div>
+						<div class="leaf-weights-grid">
+							<div class="leaf-weight-field">
+								<label>1. Cuánto Facturó (%)</label>
+								<input type="number" min="0" max="100" step="1" id="leaf-w-billed" value="40">
+							</div>
+							<div class="leaf-weight-field">
+								<label>2. Cuánto Pagó (%)</label>
+								<input type="number" min="0" max="100" step="1" id="leaf-w-paid" value="30">
+							</div>
+							<div class="leaf-weight-field">
+								<label>3. Rapidez Sin Vencer (%)</label>
+								<input type="number" min="0" max="100" step="1" id="leaf-w-ontime" value="20">
+							</div>
+							<div class="leaf-weight-field">
+								<label>4. Sin Pago Vencido (%)</label>
+								<input type="number" min="0" max="100" step="1" id="leaf-w-overdue" value="10">
+							</div>
+							<div class="leaf-weights-apply">
+								<span class="leaf-weights-sum" id="leaf-weights-sum">Total: 100%</span>
+								<button type="button" class="leaf-apply-btn" id="leaf-apply-weights">Aplicar Pesos</button>
+							</div>
+						</div>
+					</div>
 					<div id="leaf-cust-kpis"></div>
 					<div id="leaf-cust-podium"></div>
 					<div class="leaf-card" id="leaf-cust-chart-card">
@@ -629,6 +768,68 @@ class ReporteRentabilidadClientesApp {
 				me.open_customer_modal(customer);
 			}
 		});
+
+		$(this.wrapper).on('input', '#leaf-w-billed, #leaf-w-paid, #leaf-w-ontime, #leaf-w-overdue', function() {
+			me.update_weights_sum_badge();
+		});
+
+		$(this.wrapper).on('click', '#leaf-apply-weights', function() {
+			me.read_weights_from_inputs();
+			me.load_dashboard_data();
+		});
+
+		$(this.wrapper).on('click', '.leaf-preset-btn', function() {
+			var preset = $(this).data('preset');
+			var map = {
+				gaja: [40, 30, 20, 10],
+				sales: [60, 20, 10, 10],
+				collection: [20, 40, 20, 20]
+			};
+			var vals = map[preset] || [40, 30, 20, 10];
+			$(me.wrapper).find('#leaf-w-billed').val(vals[0]);
+			$(me.wrapper).find('#leaf-w-paid').val(vals[1]);
+			$(me.wrapper).find('#leaf-w-ontime').val(vals[2]);
+			$(me.wrapper).find('#leaf-w-overdue').val(vals[3]);
+			me.update_weights_sum_badge();
+			me.read_weights_from_inputs();
+			me.load_dashboard_data();
+		});
+	}
+
+	read_weights_from_inputs() {
+		this.weights = {
+			w_billed: Math.max(flt($(this.wrapper).find('#leaf-w-billed').val()), 0),
+			w_paid: Math.max(flt($(this.wrapper).find('#leaf-w-paid').val()), 0),
+			w_ontime_speed: Math.max(flt($(this.wrapper).find('#leaf-w-ontime').val()), 0),
+			w_overdue: Math.max(flt($(this.wrapper).find('#leaf-w-overdue').val()), 0)
+		};
+	}
+
+	update_weights_sum_badge() {
+		var total =
+			Math.max(flt($(this.wrapper).find('#leaf-w-billed').val()), 0) +
+			Math.max(flt($(this.wrapper).find('#leaf-w-paid').val()), 0) +
+			Math.max(flt($(this.wrapper).find('#leaf-w-ontime').val()), 0) +
+			Math.max(flt($(this.wrapper).find('#leaf-w-overdue').val()), 0);
+		var badge = $(this.wrapper).find('#leaf-weights-sum');
+		badge.text('Total: ' + Math.round(total) + '%');
+		if (Math.abs(total - 100) > 0.01) {
+			badge.addClass('warn').attr('title', 'Se normalizará automáticamente a 100%');
+		} else {
+			badge.removeClass('warn').attr('title', '');
+		}
+	}
+
+	update_sidebar_weights(w) {
+		if (!w) return;
+		$(this.wrapper).find('#leaf-sidebar-weights-info').html(
+			'<strong>Pesos de Criterio:</strong><br>' +
+			'1. ' + this.fmt_number(w.billed, 0) + '% Facturado<br>' +
+			'2. ' + this.fmt_number(w.paid, 0) + '% Pagado<br>' +
+			'3. ' + this.fmt_number(w.ontime_speed, 0) + '% Rapidez sin vencer<br>' +
+			'4. ' + this.fmt_number(w.overdue, 0) + '% Sin pago vencido<br><br>' +
+			'Haz clic en cualquier cliente para ver su ficha detallada.'
+		);
 	}
 
 	get_filter_values() {
@@ -643,7 +844,11 @@ class ReporteRentabilidadClientesApp {
 			customer_group: this.f_customer_group.get_value() || '',
 			territory: this.f_territory.get_value() || '',
 			naming_series: selected_series.length ? JSON.stringify(selected_series) : '',
-			top_n: cint(this.f_top_n.get_value()) || 20
+			top_n: cint(this.f_top_n.get_value()) || 20,
+			w_billed: this.weights.w_billed,
+			w_paid: this.weights.w_paid,
+			w_ontime_speed: this.weights.w_ontime_speed,
+			w_overdue: this.weights.w_overdue
 		};
 	}
 
@@ -659,6 +864,7 @@ class ReporteRentabilidadClientesApp {
 				if (r.message) {
 					me.last_data = r.message;
 					me.currency = r.message.currency || me.currency;
+					me.update_sidebar_weights(r.message.weights);
 					me.render_kpis();
 					me.render_podium();
 					me.render_active_view();
@@ -747,6 +953,8 @@ class ReporteRentabilidadClientesApp {
 
 	render_active_view() {
 		if (!this.last_data) return;
+		var show_weights = (this.active_view === 'overall' || this.active_view === 'weighted');
+		$(this.wrapper).find('#leaf-weights-card').toggle(show_weights);
 		this.render_chart();
 		this.render_table();
 	}
@@ -802,6 +1010,22 @@ class ReporteRentabilidadClientesApp {
 					datasets: [{ name: 'Días promedio', values: charts.punctuality.values }]
 				};
 			}
+		} else if (this.active_view === 'weighted') {
+			var w = this.last_data.weights || { billed: 40, paid: 30, ontime_speed: 20, overdue: 10 };
+			title = 'Top 10 Clientes — Desglose de Score por Criterio Ponderado';
+			sub = 'Aporte exacto de puntos (0-100): Facturado (' + w.billed + '%), Pagado (' + w.paid + '%), Rapidez sin vencer (' + w.ontime_speed + '%), Sin vencido (' + w.overdue + '%)';
+			colors = ['#1e3a5f', '#7cb342', '#2a9d8f', '#f59e0b'];
+			if (charts.weighted_breakdown && charts.weighted_breakdown.labels.length) {
+				data = {
+					labels: charts.weighted_breakdown.labels,
+					datasets: [
+						{ name: 'Facturado', values: charts.weighted_breakdown.pts_billed },
+						{ name: 'Pagado', values: charts.weighted_breakdown.pts_paid },
+						{ name: 'Rapidez sin vencer', values: charts.weighted_breakdown.pts_ontime_speed },
+						{ name: 'Sin pago vencido', values: charts.weighted_breakdown.pts_overdue }
+					]
+				};
+			}
 		}
 
 		$(this.wrapper).find('#leaf-chart-title').text(title);
@@ -818,7 +1042,10 @@ class ReporteRentabilidadClientesApp {
 				type: 'bar',
 				height: 260,
 				colors: colors,
-				barOptions: { spaceRatio: 0.35 }
+				barOptions: {
+					spaceRatio: 0.35,
+					stacked: this.active_view === 'weighted' ? 1 : 0
+				}
 			});
 		} catch (e) {
 			chart_el.html('<div class="leaf-empty">Gráfico no disponible en este navegador.</div>');
@@ -854,11 +1081,13 @@ class ReporteRentabilidadClientesApp {
 			});
 		}
 
+		var w = (this.last_data && this.last_data.weights) || { billed: 40, paid: 30, ontime_speed: 20, overdue: 10 };
 		var titles = {
-			overall: ['Ranking Top ' + top_n + ' — Mejores Clientes (Ventas y Pagos)', 'Ordenado por Score combinado de ventas, cobranza y puntualidad de pago'],
+			overall: ['Ranking Top ' + top_n + ' — Mejores Clientes (Ventas y Pagos)', 'Ordenado por Score ponderado (' + w.billed + '% Facturado, ' + w.paid + '% Pagado, ' + w.ontime_speed + '% Rapidez sin vencer, ' + w.overdue + '% Sin vencido)'],
 			revenue: ['Ranking Top ' + top_n + ' — Clientes que Compran Más en Dinero', 'Ordenado por monto total facturado con participación y Pareto acumulado'],
 			items: ['Ranking Top ' + top_n + ' — Clientes que Compran Más en Ítems', 'Ordenado por total de unidades facturadas y variedad de artículos'],
-			punctuality: ['Ranking Top ' + top_n + ' — Clientes con Pagos al Día y Menor Tiempo de Pago', 'Prioriza clientes sin facturas vencidas y con menor promedio de días de cobro']
+			punctuality: ['Ranking Top ' + top_n + ' — Clientes con Pagos al Día y Menor Tiempo de Pago', 'Prioriza clientes sin facturas vencidas y con menor promedio de días de cobro'],
+			weighted: ['Ranking Ponderado Top ' + top_n + ' — Desglose por Criterio de Prioridad', 'Puntos obtenidos en cada uno de los 4 criterios configurables (escala 0 a 100)']
 		};
 
 		$(this.wrapper).find('#leaf-table-title').text(titles[this.active_view][0]);
@@ -980,6 +1209,40 @@ class ReporteRentabilidadClientesApp {
 					<td class="text-right" style="color:${r.overdue_amount > 0 ? '#b91c1c' : '#166534'};">${this.fmt_currency(r.overdue_amount)}</td>
 					<td class="text-right">${this.fmt_currency(r.total_paid)}</td>
 					<td class="text-right">${this.fmt_currency(r.outstanding_amount)}</td>
+				</tr>`).join('');
+		} else if (this.active_view === 'weighted') {
+			thead = `
+				<tr>
+					<th class="text-center">#</th>
+					<th>Cliente</th>
+					<th class="text-center">Score Total</th>
+					<th class="text-right">Facturado</th>
+					<th class="text-right">1. Pts Fact. (${this.fmt_number(w.billed, 0)}%)</th>
+					<th class="text-right">% Pagado</th>
+					<th class="text-right">2. Pts Pago (${this.fmt_number(w.paid, 0)}%)</th>
+					<th class="text-right">Días Sin Vencer</th>
+					<th class="text-right">3. Pts Rapidez (${this.fmt_number(w.ontime_speed, 0)}%)</th>
+					<th class="text-right">Pagadas Vencidas</th>
+					<th class="text-right">4. Pts Sin Venc. (${this.fmt_number(w.overdue, 0)}%)</th>
+					<th class="text-center">Estado</th>
+				</tr>`;
+			tbody = rows.map((r, i) => `
+				<tr class="leaf-rank-row" data-customer="${this.esc(r.customer)}">
+					<td class="text-center">${this.rank_badge(i + 1)}</td>
+					<td><strong>${this.esc(r.customer_name)}</strong><div style="font-size:11px;color:#6b7f91;">${this.esc(r.customer)}</div></td>
+					<td class="text-center">
+						<span class="leaf-score-bar"><span class="leaf-score-fill" style="width:${Math.min(r.composite_score, 100)}%;"></span></span>
+						<strong>${this.fmt_number(r.composite_score, 1)}</strong>
+					</td>
+					<td class="text-right">${this.fmt_currency(r.total_billed)}</td>
+					<td class="text-right"><strong>${this.fmt_number(r.pts_billed, 1)}</strong></td>
+					<td class="text-right">${this.fmt_number(r.collection_rate, 1)}%</td>
+					<td class="text-right"><strong>${this.fmt_number(r.pts_paid, 1)}</strong></td>
+					<td class="text-right">${r.avg_ontime_payment_days !== null ? (this.fmt_number(r.avg_ontime_payment_days, 1) + ' d') : 'N/A'}</td>
+					<td class="text-right"><strong>${this.fmt_number(r.pts_ontime_speed, 1)}</strong></td>
+					<td class="text-right" style="color:${(r.paid_late_count + r.overdue_invoices) > 0 ? '#b91c1c' : '#166534'};">${this.fmt_number(r.paid_late_count)} / ${this.fmt_number(r.overdue_invoices)}</td>
+					<td class="text-right"><strong>${this.fmt_number(r.pts_overdue, 1)}</strong></td>
+					<td class="text-center">${this.status_badge(r.payment_status)}</td>
 				</tr>`).join('');
 		}
 

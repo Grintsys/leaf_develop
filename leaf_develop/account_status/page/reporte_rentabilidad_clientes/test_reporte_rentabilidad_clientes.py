@@ -84,3 +84,32 @@ class TestReporteRentabilidadClientes(unittest.TestCase):
         self.assertEqual(empty_res["kpis"]["active_customers"], 0)
         self.assertEqual(empty_res["filters"]["naming_series"], ["__NO_EXISTE_1__", "__NO_EXISTE_2__"])
 
+    def test_weighted_criteria_and_fifth_excel_sheet(self):
+        frappe.set_user("Administrator")
+        norm = panel._normalize_weights(50, 25, 25, 0)
+        self.assertEqual(norm["billed"], 50.0)
+        self.assertEqual(norm["paid"], 25.0)
+        self.assertEqual(norm["ontime_speed"], 25.0)
+        self.assertEqual(norm["overdue"], 0.0)
+
+        res = panel.get_customer_profitability_dashboard(
+            top_n=20, w_billed=40, w_paid=30, w_ontime_speed=20, w_overdue=10
+        )
+        self.assertEqual(res["weights"]["billed"], 40.0)
+        self.assertIn("weighted", res["rankings"])
+        self.assertIn("weighted_breakdown", res["charts"])
+        if res["rankings"]["weighted"]:
+            row = res["rankings"]["weighted"][0]
+            for field in ("pts_billed", "pts_paid", "pts_ontime_speed", "pts_overdue", "paid_late_count"):
+                self.assertIn(field, row)
+
+        panel.export_customer_profitability_xlsx(
+            top_n=20, w_billed=40, w_paid=30, w_ontime_speed=20, w_overdue=10
+        )
+        from io import BytesIO
+        import openpyxl
+        wb = openpyxl.load_workbook(BytesIO(frappe.local.response.filecontent))
+        self.assertIn("Ranking Ponderado", wb.sheetnames)
+        self.assertEqual(len(wb.sheetnames), 5)
+
+
