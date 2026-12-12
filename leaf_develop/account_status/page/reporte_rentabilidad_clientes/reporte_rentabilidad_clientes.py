@@ -2,6 +2,7 @@
 from __future__ import unicode_literals
 
 from io import BytesIO
+import hashlib
 import json
 import frappe
 from frappe import _
@@ -131,6 +132,7 @@ def _build_invoice_where(
     """Build parameterized SQL WHERE clauses for submitted Sales Invoices."""
     clauses = ["si.docstatus = 1"]
     params = {}
+    needs_customer_join = False
 
     if company:
         clauses.append("si.company = %(company)s")
@@ -144,9 +146,11 @@ def _build_invoice_where(
     if customer_group:
         clauses.append("COALESCE(NULLIF(c.customer_group, ''), si.customer_group) = %(customer_group)s")
         params["customer_group"] = customer_group
+        needs_customer_join = True
     if territory:
         clauses.append("COALESCE(NULLIF(c.territory, ''), si.territory) = %(territory)s")
         params["territory"] = territory
+        needs_customer_join = True
     if customer:
         clauses.append("si.customer = %(customer)s")
         params["customer"] = customer
@@ -156,7 +160,92 @@ def _build_invoice_where(
         clauses.append("si.naming_series IN %(naming_series)s")
         params["naming_series"] = tuple(series_list)
 
-    return " AND ".join(clauses), params
+    return " AND ".join(clauses), params, needs_customer_join
+
+
+def _get_customer_documents_summary(company=None, customer=None):
+    """Fetch unpaid/overdue migrated balances from custom DocType `Customer Documents`."""
+    if not frappe.db.table_exists("Customer Documents"):
+        return {}
+
+    clauses = ["cd.docstatus = 1", "IFNULL(cd.outstanding_amount, 0) > 0.01"]
+    params = {}
+    if company:
+        clauses.append("cd.company = %(company)s")
+        params["company"] = company
+    if customer:
+        clauses.append("cd.customer = %(customer)s")
+        params["customer"] = customer
+
+    rows = frappe.db.sql(
+        """
+        SELECT
+            cd.customer,
+            COUNT(*) AS cd_open_count,
+            COALESCE(SUM(cd.outstanding_amount), 0) AS cd_outstanding,
+            SUM(
+                CASE
+                    WHEN cd.due_date IS NOT NULL AND cd.due_date < CURDATE()
+                    THEN 1 ELSE 0
+                END
+            ) AS cd_overdue_count,
+            COALESCE(SUM(
+                CASE
+                    WHEN cd.due_date IS NOT NULL AND cd.due_date < CURDATE()
+                    THEN cd.outstanding_amount ELSE 0
+                END
+            ), 0) AS cd_overdue_amount
+        FROM `tabCustomer Documents` cd
+        WHERE {where_sql}
+        GROUP BY cd.customer
+        """.format(where_sql=" AND ".join(clauses)),
+        params,
+        as_dict=True,
+    )
+    return {r["customer"]: r for r in rows}
+
+
+def _populate_top_items_for_customers(rows, where_sql, params, customer_join_sql):
+    """Fetch top purchased item ONLY for the final shortlisted Top-N customers (major perf boost)."""
+    customers = list({r["customer"] for r in rows if r.get("customer")})
+    if not customers:
+        return
+
+    q_params = dict(params)
+    q_params["top_customers"] = tuple(customers)
+
+    top_item_rows = frappe.db.sql(
+        """
+        SELECT
+            si.customer,
+            sii.item_code,
+            COALESCE(NULLIF(sii.item_name, ''), sii.item_code) AS item_name,
+            COALESCE(SUM(sii.qty), 0) AS item_qty
+        FROM `tabSales Invoice` si
+        {customer_join_sql}
+        INNER JOIN `tabSales Invoice Item` sii ON sii.parent = si.name
+        WHERE {where_sql}
+          AND si.customer IN %(top_customers)s
+        GROUP BY si.customer, sii.item_code, item_name
+        ORDER BY si.customer, item_qty DESC
+        """.format(where_sql=where_sql, customer_join_sql=customer_join_sql),
+        q_params,
+        as_dict=True,
+    )
+    top_by_cust = {}
+    for r in top_item_rows:
+        if r["customer"] not in top_by_cust:
+            top_by_cust[r["customer"]] = {
+                "item_code": r["item_code"],
+                "item_name": r["item_name"],
+                "item_qty": flt(r["item_qty"], 2),
+            }
+
+    for row in rows:
+        info = top_by_cust.get(row["customer"]) or {}
+        row["top_item_code"] = info.get("item_code") or ""
+        row["top_item_name"] = info.get("item_name") or "-"
+        row["top_item_qty"] = flt(info.get("item_qty"), 2)
 
 
 def _normalize_weights(w_billed=40, w_paid=30, w_ontime_speed=20, w_overdue=10):
@@ -173,10 +262,11 @@ def _normalize_weights(w_billed=40, w_paid=30, w_ontime_speed=20, w_overdue=10):
     return {k: round((v / total) * 100.0, 2) for k, v in raw.items()}
 
 
-def _compute_customer_rows(where_sql, params, weights=None):
-    """Aggregate sales, payments, items, and payment punctuality per customer."""
+def _compute_customer_rows(where_sql, params, weights=None, company=None, customer=None, needs_customer_join=False):
+    """Aggregate sales, payments, items, Customer Documents debt, and punctuality per customer."""
     if not weights:
         weights = _normalize_weights()
+    customer_join_sql = "LEFT JOIN `tabCustomer` c ON c.name = si.customer" if needs_customer_join else ""
     sales_rows = frappe.db.sql(
         """
         SELECT
@@ -227,41 +317,17 @@ def _compute_customer_rows(where_sql, params, weights=None):
             COALESCE(SUM(sii.qty), 0) AS total_qty,
             COUNT(DISTINCT sii.item_code) AS distinct_items
         FROM `tabSales Invoice` si
-        LEFT JOIN `tabCustomer` c ON c.name = si.customer
+        {customer_join_sql}
         INNER JOIN `tabSales Invoice Item` sii ON sii.parent = si.name
         WHERE {where_sql}
         GROUP BY si.customer
-        """.format(where_sql=where_sql),
+        """.format(where_sql=where_sql, customer_join_sql=customer_join_sql),
         params,
         as_dict=True,
     )
     items_by_customer = {r["customer"]: r for r in item_rows}
 
-    top_item_rows = frappe.db.sql(
-        """
-        SELECT
-            si.customer,
-            sii.item_code,
-            COALESCE(NULLIF(sii.item_name, ''), sii.item_code) AS item_name,
-            COALESCE(SUM(sii.qty), 0) AS item_qty
-        FROM `tabSales Invoice` si
-        LEFT JOIN `tabCustomer` c ON c.name = si.customer
-        INNER JOIN `tabSales Invoice Item` sii ON sii.parent = si.name
-        WHERE {where_sql}
-        GROUP BY si.customer, sii.item_code, item_name
-        ORDER BY si.customer, item_qty DESC
-        """.format(where_sql=where_sql),
-        params,
-        as_dict=True,
-    )
-    top_item_by_customer = {}
-    for r in top_item_rows:
-        if r["customer"] not in top_item_by_customer:
-            top_item_by_customer[r["customer"]] = {
-                "item_code": r["item_code"],
-                "item_name": r["item_name"],
-                "item_qty": flt(r["item_qty"], 2),
-            }
+    cd_by_customer = _get_customer_documents_summary(company=company, customer=customer)
 
     # Payment punctuality: measure days from invoice posting_date to last Payment Entry posting_date.
     # Separates invoices paid on/before due_date (criterion 3) vs paid after due_date (criterion 4).
@@ -290,7 +356,7 @@ def _compute_customer_rows(where_sql, params, weights=None):
                     THEN 1 ELSE 0
                 END AS paid_on_time
             FROM `tabSales Invoice` si
-            LEFT JOIN `tabCustomer` c ON c.name = si.customer
+            {customer_join_sql}
             LEFT JOIN `tabPayment Entry Reference` per
                 ON per.reference_doctype = 'Sales Invoice'
                AND per.reference_name = si.name
@@ -303,7 +369,7 @@ def _compute_customer_rows(where_sql, params, weights=None):
             GROUP BY si.name, si.customer, si.posting_date, si.due_date
         ) inv
         GROUP BY inv.customer
-        """.format(where_sql=where_sql),
+        """.format(where_sql=where_sql, customer_join_sql=customer_join_sql),
         params,
         as_dict=True,
     )
@@ -318,14 +384,26 @@ def _compute_customer_rows(where_sql, params, weights=None):
         invoice_count = cint(r["invoice_count"])
         total_billed = flt(r["total_billed"], 2)
         net_billed = flt(r["net_billed"], 2)
-        outstanding = max(flt(r["outstanding_amount"], 2), 0.0)
-        total_paid = max(flt(total_billed - outstanding, 2), 0.0)
-        overdue_invoices = cint(r["overdue_invoices"])
-        overdue_amount = max(flt(r["overdue_amount"], 2), 0.0)
+        si_outstanding = max(flt(r["outstanding_amount"], 2), 0.0)
+        total_paid = max(flt(total_billed - si_outstanding, 2), 0.0)
+        si_overdue_invoices = cint(r["overdue_invoices"])
+        si_overdue_amount = max(flt(r["overdue_amount"], 2), 0.0)
 
+        # Include legacy/migrated balances from Customer Documents
+        cd_info = cd_by_customer.get(cust) or {}
+        cd_open_count = cint(cd_info.get("cd_open_count"))
+        cd_outstanding = max(flt(cd_info.get("cd_outstanding"), 2), 0.0)
+        cd_overdue_count = cint(cd_info.get("cd_overdue_count"))
+        cd_overdue_amount = max(flt(cd_info.get("cd_overdue_amount"), 2), 0.0)
+
+        outstanding = round(si_outstanding + cd_outstanding, 2)
+        overdue_invoices = si_overdue_invoices + cd_overdue_count
+        overdue_amount = round(si_overdue_amount + cd_overdue_amount, 2)
+
+        effective_debt_base = total_billed + cd_outstanding
         collection_rate = (
-            min(round((total_paid / total_billed) * 100.0, 1), 100.0)
-            if total_billed > 0
+            min(round((total_paid / effective_debt_base) * 100.0, 1), 100.0)
+            if effective_debt_base > 0
             else 0.0
         )
         avg_ticket = flt(total_billed / invoice_count, 2) if invoice_count > 0 else 0.0
@@ -335,7 +413,6 @@ def _compute_customer_rows(where_sql, params, weights=None):
         total_qty = flt(item_info.get("total_qty"), 2)
         distinct_items = cint(item_info.get("distinct_items"))
         upt = flt(total_qty / invoice_count, 2) if invoice_count > 0 else 0.0
-        top_item = top_item_by_customer.get(cust) or {}
 
         pay_info = pay_by_customer.get(cust)
         if pay_info and cint(pay_info.get("settled_invoices")) > 0:
@@ -369,7 +446,7 @@ def _compute_customer_rows(where_sql, params, weights=None):
         raw_billed = (max(total_billed, 0.0) / max_sales) * 100.0
         pts_billed = round(raw_billed * (weights["billed"] / 100.0), 2)
 
-        # 2) Paid ratio of billed amount
+        # 2) Paid ratio of billed amount + unpaid Customer Documents
         raw_paid = collection_rate
         pts_paid = round(raw_paid * (weights["paid"] / 100.0), 2)
 
@@ -380,16 +457,27 @@ def _compute_customer_rows(where_sql, params, weights=None):
             raw_ontime_speed = 0.0
         pts_ontime_speed = round(raw_ontime_speed * (weights["ontime_speed"] / 100.0), 2)
 
-        # 4) Penalty for invoices paid already overdue or currently overdue
-        late_or_overdue_count = paid_late_count + overdue_invoices
-        if invoice_count > 0:
-            clean_ratio = max(0.0, 1.0 - (late_or_overdue_count / float(invoice_count)))
-            raw_overdue = clean_ratio * 100.0
+        # 4) Penalty for invoices paid already overdue OR currently overdue (Sales Invoice + Customer Documents)
+        if cd_overdue_amount > 0.01:
+            pts_overdue = 0.0
         else:
-            raw_overdue = 0.0
-        pts_overdue = round(raw_overdue * (weights["overdue"] / 100.0), 2)
+            total_docs_denom = invoice_count + cd_open_count
+            late_or_overdue_count = paid_late_count + overdue_invoices
+            if total_docs_denom > 0:
+                clean_ratio = max(0.0, 1.0 - (late_or_overdue_count / float(total_docs_denom)))
+                raw_overdue = clean_ratio * 100.0
+            else:
+                raw_overdue = 0.0
+            pts_overdue = round(raw_overdue * (weights["overdue"] / 100.0), 2)
 
-        composite_score = round(pts_billed + pts_paid + pts_ontime_speed + pts_overdue, 1)
+        raw_composite = pts_billed + pts_paid + pts_ontime_speed + pts_overdue
+        # Delinquency multiplier: customers with overdue migrated debt in Customer Documents cannot rank high
+        if cd_overdue_amount > 0.01:
+            composite_score = round(raw_composite * 0.65, 1)
+        elif overdue_amount > 0.01:
+            composite_score = round(raw_composite * 0.85, 1)
+        else:
+            composite_score = round(raw_composite, 1)
 
         enriched.append({
             "customer": cust,
@@ -401,6 +489,10 @@ def _compute_customer_rows(where_sql, params, weights=None):
             "total_billed": total_billed,
             "net_billed": net_billed,
             "total_paid": total_paid,
+            "si_outstanding": si_outstanding,
+            "cd_outstanding": cd_outstanding,
+            "cd_overdue_count": cd_overdue_count,
+            "cd_overdue_amount": cd_overdue_amount,
             "outstanding_amount": outstanding,
             "collection_rate": collection_rate,
             "avg_ticket": avg_ticket,
@@ -408,9 +500,9 @@ def _compute_customer_rows(where_sql, params, weights=None):
             "total_qty": total_qty,
             "distinct_items": distinct_items,
             "upt": upt,
-            "top_item_code": top_item.get("item_code") or "",
-            "top_item_name": top_item.get("item_name") or "-",
-            "top_item_qty": flt(top_item.get("item_qty"), 2),
+            "top_item_code": "",
+            "top_item_name": "-",
+            "top_item_qty": 0.0,
             "settled_invoices": settled_invoices,
             "avg_payment_days": avg_payment_days,
             "avg_ontime_payment_days": avg_ontime_payment_days,
@@ -445,6 +537,7 @@ def get_customer_profitability_dashboard(
     w_paid=30,
     w_ontime_speed=20,
     w_overdue=10,
+    force_refresh=0,
 ):
     """Return KPIs, highlights, charts, and Top-N customer rankings across all criteria."""
     _check_permissions()
@@ -452,7 +545,28 @@ def get_customer_profitability_dashboard(
     limit_n = max(1, min(cint(top_n) or 20, 100))
     weights = _normalize_weights(w_billed, w_paid, w_ontime_speed, w_overdue)
     series_list = _parse_naming_series(naming_series)
-    where_sql, params = _build_invoice_where(
+
+    cache_key_payload = json.dumps(
+        {
+            "company": company or "",
+            "from_date": str(from_date) if from_date else "",
+            "to_date": str(to_date) if to_date else "",
+            "customer_group": customer_group or "",
+            "territory": territory or "",
+            "customer": customer or "",
+            "naming_series": series_list,
+            "top_n": limit_n,
+            "weights": weights,
+        },
+        sort_keys=True,
+    )
+    cache_key = "leaf_cust_prof_v2:" + hashlib.md5(cache_key_payload.encode("utf-8")).hexdigest()
+    if not cint(force_refresh):
+        cached = frappe.cache().get_value(cache_key)
+        if cached:
+            return cached
+
+    where_sql, params, needs_customer_join = _build_invoice_where(
         company=company,
         from_date=from_date,
         to_date=to_date,
@@ -462,7 +576,14 @@ def get_customer_profitability_dashboard(
         naming_series=series_list,
     )
 
-    rows = _compute_customer_rows(where_sql, params, weights=weights)
+    rows = _compute_customer_rows(
+        where_sql,
+        params,
+        weights=weights,
+        company=company,
+        customer=customer,
+        needs_customer_join=needs_customer_join,
+    )
 
     currency = "HNL"
     if company and frappe.db.exists("Company", company):
@@ -507,6 +628,10 @@ def get_customer_profitability_dashboard(
         ),
     )[:limit_n]
 
+    # Populate top_item_name ONLY for shortlisted Top-N item ranking rows (avoids scanning full DB)
+    customer_join_sql = "LEFT JOIN `tabCustomer` c ON c.name = si.customer" if needs_customer_join else ""
+    _populate_top_items_for_customers(ranking_items, where_sql, params, customer_join_sql)
+
     total_billed = round(sum(r["total_billed"] for r in rows), 2)
     total_paid = round(sum(r["total_paid"] for r in rows), 2)
     total_outstanding = round(sum(r["outstanding_amount"] for r in rows), 2)
@@ -530,7 +655,7 @@ def get_customer_profitability_dashboard(
             "values": [flt(r.get(value_key) or 0, 2) for r in subset],
         }
 
-    return {
+    result = {
         "currency": currency,
         "top_n": limit_n,
         "weights": weights,
@@ -551,6 +676,7 @@ def get_customer_profitability_dashboard(
             "total_paid": total_paid,
             "total_outstanding": total_outstanding,
             "total_overdue": total_overdue,
+            "total_cd_overdue": round(sum(r["cd_overdue_amount"] for r in rows), 2),
             "collection_rate": collection_rate_global,
             "total_units": total_units,
             "avg_dso_days": avg_dso_global,
@@ -603,6 +729,8 @@ def get_customer_profitability_dashboard(
             },
         },
     }
+    frappe.cache().set_value(cache_key, result, expires_in_sec=120)
+    return result
 
 
 @frappe.whitelist()
@@ -612,7 +740,7 @@ def get_customer_detail(customer, company=None, from_date=None, to_date=None, na
     if not customer:
         frappe.throw(_("Debe especificar un Cliente"))
 
-    where_sql, params = _build_invoice_where(
+    where_sql, params, _ = _build_invoice_where(
         company=company,
         from_date=from_date,
         to_date=to_date,
@@ -663,10 +791,37 @@ def get_customer_detail(customer, company=None, from_date=None, to_date=None, na
         inv["posting_date"] = str(inv["posting_date"]) if inv["posting_date"] else ""
         inv["due_date"] = str(inv["due_date"]) if inv["due_date"] else ""
 
+    customer_documents = []
+    if frappe.db.table_exists("Customer Documents"):
+        cd_clauses = [
+            "docstatus = 1",
+            "customer = %(customer)s",
+            "IFNULL(outstanding_amount, 0) > 0.01",
+        ]
+        cd_params = {"customer": customer}
+        if company:
+            cd_clauses.append("company = %(company)s")
+            cd_params["company"] = company
+        customer_documents = frappe.db.sql(
+            """
+            SELECT name, posting_date, due_date, grand_total, outstanding_amount, status
+            FROM `tabCustomer Documents`
+            WHERE {where_sql}
+            ORDER BY due_date ASC, posting_date ASC
+            LIMIT 20
+            """.format(where_sql=" AND ".join(cd_clauses)),
+            cd_params,
+            as_dict=True,
+        )
+        for doc in customer_documents:
+            doc["posting_date"] = str(doc["posting_date"]) if doc["posting_date"] else ""
+            doc["due_date"] = str(doc["due_date"]) if doc["due_date"] else ""
+
     return {
         "customer": customer,
         "customer_name": frappe.db.get_value("Customer", customer, "customer_name") or customer,
         "invoices": invoices,
+        "customer_documents": customer_documents,
         "top_items": top_items,
     }
 
@@ -812,7 +967,8 @@ def export_customer_profitability_xlsx(
             "Facturado", "Pts Facturado ({0}%)".format(w["billed"]),
             "Cobrado", "% Cobranza", "Pts Pagado ({0}%)".format(w["paid"]),
             "Días Sin Vencer", "Pts Rapidez ({0}%)".format(w["ontime_speed"]),
-            "Pagadas Vencidas", "Vencidas Abiertas", "Pts Sin Vencido ({0}%)".format(w["overdue"]),
+            "Pagadas Vencidas", "Vencidas Abiertas", "Saldo Vencido Doc. Cliente",
+            "Pts Sin Vencido ({0}%)".format(w["overdue"]),
             "Estado",
         ],
         [
@@ -822,7 +978,8 @@ def export_customer_profitability_xlsx(
                 r["total_paid"], r["collection_rate"], r["pts_paid"],
                 r["avg_ontime_payment_days"] if r["avg_ontime_payment_days"] is not None else "N/A",
                 r["pts_ontime_speed"],
-                r["paid_late_count"], r["overdue_invoices"], r["pts_overdue"],
+                r["paid_late_count"], r["overdue_invoices"], r["cd_overdue_amount"],
+                r["pts_overdue"],
                 r["payment_status"],
             ]
             for idx, r in enumerate(data["rankings"]["weighted"], start=1)

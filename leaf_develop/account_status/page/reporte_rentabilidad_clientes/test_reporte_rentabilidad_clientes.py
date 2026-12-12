@@ -112,4 +112,17 @@ class TestReporteRentabilidadClientes(unittest.TestCase):
         self.assertIn("Ranking Ponderado", wb.sheetnames)
         self.assertEqual(len(wb.sheetnames), 5)
 
+    def test_customer_documents_integration_and_cache(self):
+        frappe.set_user("Administrator")
+        res = panel.get_customer_profitability_dashboard(top_n=20, force_refresh=1)
+        self.assertIn("total_cd_overdue", res["kpis"])
+        if res["rankings"]["overall"]:
+            row = res["rankings"]["overall"][0]
+            for field in ("cd_outstanding", "cd_overdue_count", "cd_overdue_amount"):
+                self.assertIn(field, row)
+        # Second call without force_refresh should serve cleanly from Redis cache
+        res_cached = panel.get_customer_profitability_dashboard(top_n=20, force_refresh=0)
+        self.assertEqual(res_cached["kpis"]["total_billed"], res["kpis"]["total_billed"])
+
+
 

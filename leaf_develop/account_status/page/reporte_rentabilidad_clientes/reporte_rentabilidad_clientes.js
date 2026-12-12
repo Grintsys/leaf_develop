@@ -55,7 +55,7 @@ class ReporteRentabilidadClientesApp {
 	setup_header_actions() {
 		var me = this;
 		this.page.set_primary_action(__('Actualizar Panel'), function() {
-			me.load_dashboard_data();
+			me.load_dashboard_data(true);
 		}, 'octicon octicon-sync');
 
 		this.page.add_inner_button(__('Este Mes'), function() {
@@ -852,9 +852,12 @@ class ReporteRentabilidadClientesApp {
 		};
 	}
 
-	load_dashboard_data() {
+	load_dashboard_data(force_refresh) {
 		var me = this;
 		var args = this.get_filter_values();
+		if (force_refresh) {
+			args.force_refresh = 1;
+		}
 		$(this.wrapper).find('#leaf-cust-table').html('<div class="leaf-empty"><i class="fa fa-spinner fa-spin"></i> Cargando análisis de clientes...</div>');
 
 		frappe.call({
@@ -1119,7 +1122,11 @@ class ReporteRentabilidadClientesApp {
 			tbody = rows.map((r, i) => `
 				<tr class="leaf-rank-row" data-customer="${this.esc(r.customer)}">
 					<td class="text-center">${this.rank_badge(i + 1)}</td>
-					<td><strong>${this.esc(r.customer_name)}</strong><div style="font-size:11px;color:#6b7f91;">${this.esc(r.customer)}</div></td>
+					<td>
+						<strong>${this.esc(r.customer_name)}</strong>
+						<div style="font-size:11px;color:#6b7f91;">${this.esc(r.customer)}</div>
+						${r.cd_overdue_amount > 0.01 ? '<div style="font-size:10.5px;color:#b91c1c;font-weight:700;">Doc. Cliente vencido: ' + this.fmt_currency(r.cd_overdue_amount) + '</div>' : ''}
+					</td>
 					<td>${this.esc(r.customer_group)}</td>
 					<td class="text-center">
 						<span class="leaf-score-bar"><span class="leaf-score-fill" style="width:${Math.min(r.composite_score, 100)}%;"></span></span>
@@ -1229,7 +1236,11 @@ class ReporteRentabilidadClientesApp {
 			tbody = rows.map((r, i) => `
 				<tr class="leaf-rank-row" data-customer="${this.esc(r.customer)}">
 					<td class="text-center">${this.rank_badge(i + 1)}</td>
-					<td><strong>${this.esc(r.customer_name)}</strong><div style="font-size:11px;color:#6b7f91;">${this.esc(r.customer)}</div></td>
+					<td>
+						<strong>${this.esc(r.customer_name)}</strong>
+						<div style="font-size:11px;color:#6b7f91;">${this.esc(r.customer)}</div>
+						${r.cd_overdue_amount > 0.01 ? '<div style="font-size:10.5px;color:#b91c1c;font-weight:700;">Doc. Cliente vencido: ' + this.fmt_currency(r.cd_overdue_amount) + '</div>' : ''}
+					</td>
 					<td class="text-center">
 						<span class="leaf-score-bar"><span class="leaf-score-fill" style="width:${Math.min(r.composite_score, 100)}%;"></span></span>
 						<strong>${this.fmt_number(r.composite_score, 1)}</strong>
@@ -1302,7 +1313,32 @@ class ReporteRentabilidadClientesApp {
 					</tr>
 				`).join('') || '<tr><td colspan="3" class="text-center text-muted">Sin ítems en el período</td></tr>';
 
+				var cd_list = info.customer_documents || [];
+				var cd_section = '';
+				if (cd_list.length) {
+					var cd_rows = cd_list.map((doc) => `
+						<tr>
+							<td><a href="#Form/Customer Documents/${encodeURIComponent(doc.name)}" target="_blank">${me.esc(doc.name)}</a></td>
+							<td>${me.esc(doc.posting_date)}</td>
+							<td style="color:#b91c1c;font-weight:700;">${me.esc(doc.due_date)}</td>
+							<td class="text-right">${me.fmt_currency(doc.grand_total)}</td>
+							<td class="text-right" style="color:#b91c1c;font-weight:700;">${me.fmt_currency(doc.outstanding_amount)}</td>
+							<td>${me.esc(doc.status)}</td>
+						</tr>
+					`).join('');
+					cd_section = `
+						<h5 style="font-weight:700;color:#991b1b;margin-top:0;">Documentos de Cliente Pendientes (Saldo Migrado)</h5>
+						<div style="max-height:180px;overflow-y:auto;margin-bottom:16px;">
+							<table class="table table-bordered table-condensed" style="font-size:12px;">
+								<thead><tr><th>Documento</th><th>Fecha</th><th>Vencimiento</th><th class="text-right">Total</th><th class="text-right">Saldo Pendiente</th><th>Estado</th></tr></thead>
+								<tbody>${cd_rows}</tbody>
+							</table>
+						</div>
+					`;
+				}
+
 				d.$body.html(`
+					${cd_section}
 					<h5 style="font-weight:700;margin-top:0;">Últimas Facturas de Venta</h5>
 					<div style="max-height:220px;overflow-y:auto;margin-bottom:16px;">
 						<table class="table table-bordered table-condensed" style="font-size:12px;">
