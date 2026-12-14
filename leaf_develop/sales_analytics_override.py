@@ -293,7 +293,7 @@ def execute_sales_analytics_all(filters=None):
 
 
 SALES_ANALYTICS_JS_PATCH = """
-(function() {
+;(function() {
 	var cfg = frappe.query_reports["Sales Analytics"];
 	if (!cfg || !cfg.filters) {
 		return;
